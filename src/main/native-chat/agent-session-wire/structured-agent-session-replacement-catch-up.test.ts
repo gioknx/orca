@@ -137,18 +137,18 @@ it('carries the earlier journal once for a replacement, including after it has b
       const delivered = await claim('later', later, 3)
       expect(delivered.outgoing(later)).toEqual(later)
 
-      // A non-abort export failure writes the catch-up receipt so subsequent sends do not retry forever;
-      // an aborted export never writes a receipt.
-      const brokenLink: AgentSessionProviderHandleLink = {
+      // A transient non-abort failure retries on the next send and delivers full catch-up once recovered;
+      // persistent failures stop retrying after 3 non-abort attempts, and aborts never consume an attempt.
+      const transientLink: AgentSessionProviderHandleLink = {
         ...replacement,
-        linkId: 'replacement-broken',
+        linkId: 'replacement-transient',
         mintedAtFence: 4
       }
-      record.providerHandleChain = [...record.providerHandleChain, brokenLink]
-      let reads = 0
+      record.providerHandleChain = [...record.providerHandleChain, transientLink]
+      let transientReads = 0
       const realContinuationContext = journal.reads.continuationContext.bind(journal.reads)
       // oxlint-disable-next-line typescript/consistent-type-assertions -- SAFETY: ride-along uses only reads, stateDirectory, and appendItem.
-      const flakyJournal = {
+      const transientJournal = {
         stateDirectory: journal.stateDirectory,
         appendItem: journal.appendItem.bind(journal),
         reads: {
@@ -157,19 +157,19 @@ it('carries the earlier journal once for a replacement, including after it has b
             boundary?: Parameters<typeof realContinuationContext>[0],
             signal?: AbortSignal
           ) => {
-            reads += 1
             if (signal?.aborted) {
               throw signal.reason
             }
-            if (reads === 1) {
-              throw new Error('journal reader reply limit exceeded')
+            transientReads += 1
+            if (transientReads === 1) {
+              throw new Error('journal reader startup timeout')
             }
             return realContinuationContext(boundary, signal)
           }
         }
       } as unknown as AgentSessionJournal
       const firstFail = structuredAgentSessionRideAlong(
-        { sessionId, journal: flakyJournal, record: () => record },
+        { sessionId, journal: transientJournal, record: () => record },
         submission('fail-1'),
         later
       )
@@ -177,15 +177,83 @@ it('carries the earlier journal once for a replacement, including after it has b
       await firstFail.prepareCatchUp()
       expect(firstFail.outgoing(later)).toEqual(later)
       await firstFail.taken(4)
-      const secondTry = structuredAgentSessionRideAlong(
-        { sessionId, journal: flakyJournal, record: () => record },
+      const transientReceipt = await journal.reads.itemBody(
+        'orca:history-catch-up%3Areplacement-transient'
+      )
+      expect(transientReceipt).toEqual({
+        kind: 'status',
+        text: '',
+        presentation: 'history-catch-up',
+        failedAttempts: 1
+      })
+      const recoveredTry = structuredAgentSessionRideAlong(
+        { sessionId, journal: transientJournal, record: () => record },
         submission('fail-2'),
         later
       )
-      await secondTry.claim(4, scope)
-      await secondTry.prepareCatchUp()
-      expect(secondTry.outgoing(later)).toEqual(later)
-      expect(reads).toBe(1)
+      await recoveredTry.claim(4, scope)
+      await recoveredTry.prepareCatchUp()
+      expect(messageWords(recoveredTry.outgoing(later))).toContain('[user] Earlier saved message')
+      await recoveredTry.taken(4)
+      const afterRecovered = structuredAgentSessionRideAlong(
+        { sessionId, journal: transientJournal, record: () => record },
+        submission('fail-3'),
+        later
+      )
+      await afterRecovered.claim(4, scope)
+      await afterRecovered.prepareCatchUp()
+      expect(afterRecovered.outgoing(later)).toEqual(later)
+      expect(transientReads).toBe(2)
+
+      // Persistent failures cap at 3 non-abort attempts; an aborted attempt does not consume one.
+      const brokenLink: AgentSessionProviderHandleLink = {
+        ...replacement,
+        linkId: 'replacement-broken',
+        mintedAtFence: 4
+      }
+      record.providerHandleChain = [...record.providerHandleChain, brokenLink]
+      let brokenReads = 0
+      // oxlint-disable-next-line typescript/consistent-type-assertions -- SAFETY: ride-along uses only reads, stateDirectory, and appendItem.
+      const brokenJournal = {
+        stateDirectory: journal.stateDirectory,
+        appendItem: journal.appendItem.bind(journal),
+        reads: {
+          ...journal.reads,
+          continuationContext: async (
+            _boundary?: Parameters<typeof realContinuationContext>[0],
+            signal?: AbortSignal
+          ) => {
+            if (signal?.aborted) {
+              throw signal.reason
+            }
+            brokenReads += 1
+            throw new Error('corrupt journal db')
+          }
+        }
+      } as unknown as AgentSessionJournal
+      const abortCtrl = new AbortController()
+      abortCtrl.abort(new Error('cancelled'))
+      const abortedAttempt = structuredAgentSessionRideAlong(
+        { sessionId, journal: brokenJournal, record: () => record },
+        submission('broken-abort'),
+        later
+      )
+      await abortedAttempt.claim(4, scope)
+      await abortedAttempt.prepareCatchUp(abortCtrl.signal)
+      await abortedAttempt.taken(4)
+      expect(brokenReads).toBe(0)
+      for (const id of ['broken-1', 'broken-2', 'broken-3', 'broken-4']) {
+        const attempt = structuredAgentSessionRideAlong(
+          { sessionId, journal: brokenJournal, record: () => record },
+          submission(id),
+          later
+        )
+        await attempt.claim(4, scope)
+        await attempt.prepareCatchUp()
+        expect(attempt.outgoing(later)).toEqual(later)
+        await attempt.taken(4)
+      }
+      expect(brokenReads).toBe(3)
       // Earlier saved transcript remains intact despite the export failure.
       expect(await journal.reads.itemBody('orca:earlier')).not.toBeNull()
 

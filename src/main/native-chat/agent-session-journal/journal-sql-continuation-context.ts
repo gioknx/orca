@@ -14,6 +14,7 @@ import type { SqliteBindings, SqliteRow } from '../../sqlite/sqlite-statement'
 import { hydrateJournalStoredItem, readJournalStoredItem } from './journal-stored-output-rows'
 import { hasJournalStoredOutput, journalStoredRowRestoredBytes } from './journal-stored-output'
 import {
+  applySelectedSubmissionBudget,
   readAllContinuationSubmissions,
   readSelectedItemSubmissions
 } from './journal-sql-continuation-submissions'
@@ -23,8 +24,8 @@ import {
   EXCERPT_BYTES,
   EXPORT_BOUNDED_PAYLOAD,
   EXPORT_PAYLOAD,
-  MESSAGE_CLIPPED_SQL,
-  fitOversizedMessageToBudget
+  ITEM_CLIPPED_SQL,
+  fitOversizedItemToBudget
 } from './journal-sql-continuation-payload'
 
 const PAGE = 256
@@ -50,6 +51,7 @@ export function journalDomainContextHead(
 
 type JournalContinuationItemsPage = {
   items: AgentJournalRenderItem[]
+  itemSizes: number[]
   continued: JournalContinuedPayload[]
   truncated: boolean
   next: SqliteBindings | null
@@ -86,6 +88,7 @@ function readJournalDomainContinuationContext(
   boundary?: JournalContinuationBoundary
 ): JournalContinuationContext {
   const items: AgentJournalRenderItem[] = []
+  const itemSizes: number[] = []
   const continued: JournalContinuedPayload[] = []
   // One snapshot: the head and clear boundary hold for every page.
   const cursor = journalDomainContextHead(db, target)
@@ -113,10 +116,24 @@ function readJournalDomainContinuationContext(
       continued.push({ ...part, index: part.index + items.length })
     }
     items.push(...page.items)
+    itemSizes.push(...page.itemSizes)
     if (!page.next) {
       break
     }
     after = page.next
+  }
+  let submissions: JournalContinuationContext['submissions']
+  if (boundary) {
+    const selected = readSelectedItemSubmissions(db, target, clear, boundary, items)
+    if (budget) {
+      const fitted = applySelectedSubmissionBudget(selected, items, itemSizes, continued, budget)
+      submissions = fitted.submissions
+      truncated ||= fitted.truncated
+    } else {
+      submissions = selected.map((entry) => entry.payload)
+    }
+  } else {
+    submissions = readAllContinuationSubmissions(db, target, clear)
   }
   if (budget) {
     items.reverse()
@@ -125,9 +142,6 @@ function readJournalDomainContinuationContext(
       part.index = items.length - 1 - part.index
     }
   }
-  const submissions = boundary
-    ? readSelectedItemSubmissions(db, target, clear, boundary, items)
-    : readAllContinuationSubmissions(db, target, clear)
   return { cursor, items, submissions, continued, truncated }
 }
 
@@ -160,7 +174,7 @@ function readJournalDomainContinuationItemsPage(
     : []
   const rows = db
     .prepare(`SELECT ${budget ? EXPORT_BOUNDED_PAYLOAD : EXPORT_PAYLOAD} AS payload_json,
-      ${budget ? MESSAGE_CLIPPED_SQL : '0'} AS clipped,
+      ${budget ? ITEM_CLIPPED_SQL : '0'} AS clipped,
       output_blob, item_owner_json, sequence, sequence_index, ordinal
     FROM journal_items INDEXED BY journal_items_visible_position
     WHERE session_id=? AND epoch=? AND hidden=0 AND sequence>?
@@ -169,6 +183,7 @@ function readJournalDomainContinuationItemsPage(
     ORDER BY sequence ${dir}, sequence_index ${dir}, ordinal ${dir} LIMIT ?`)
     .iterate(...prefix, clear, ...boundaryParams, ...after, PAGE)
   const items: AgentJournalRenderItem[] = []
+  const itemSizes: number[] = []
   let last: SqliteRow | undefined
   let count = 0
   let budgeted = false
@@ -186,7 +201,9 @@ function readJournalDomainContinuationItemsPage(
     const clipped = Number(row.clipped) === 1
     let trimmed = false
     if (budget && prior + items.length === 0 && itemBytes > budget.remainingBytes) {
-      trimmed = fitOversizedMessageToBudget(item, budget.remainingBytes)
+      const targetBytes =
+        budget.remainingBytes > 2048 ? budget.remainingBytes - 1024 : budget.remainingBytes
+      trimmed = fitOversizedItemToBudget(item, targetBytes)
       if (trimmed) {
         itemBytes = Buffer.byteLength(JSON.stringify(item), 'utf8')
       }
@@ -204,10 +221,11 @@ function readJournalDomainContinuationItemsPage(
       continued.push({ index: items.length, itemId, revision, ...taken })
     }
     items.push(item)
+    itemSizes.push(itemBytes)
   }
   const tail = !budgeted && count === PAGE ? last : undefined
   const next: SqliteBindings = tail ? [tail.sequence, tail.sequence_index, tail.ordinal] : []
-  return { items, continued, truncated, next: next.length ? next : null }
+  return { items, itemSizes, continued, truncated, next: next.length ? next : null }
 }
 
 function continuedPayload(item: AgentJournalRenderItem, field: 'output' | 'patch') {
