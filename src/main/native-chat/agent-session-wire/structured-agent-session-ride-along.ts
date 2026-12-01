@@ -150,13 +150,7 @@ export function structuredAgentSessionRideAlong(
     },
     taken: async (fence) => {
       if (catchUp) {
-        await markReplacementCaughtUp(
-          ctx.journal,
-          catchUp,
-          submission.clientMessageId,
-          fence,
-          ctx.sessionId
-        )
+        await markReplacementCaughtUp(ctx.journal, catchUp, submission.clientMessageId, fence)
       }
       const writeReceipt = ctx.recordRanOptions?.instructions
       if (!plan) {
